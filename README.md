@@ -1,117 +1,138 @@
-# Blue-Green Deployment with Jenkins CI/CD and AWS EKS
+# Blue-Green Deployment on AWS EKS
 
-This project demonstrates a blue-green deployment strategy using Jenkins CI/CD pipeline and AWS EKS for a Python Flask web application. The pipeline allows selecting between blue and green deployments, with visually distinct UIs to clearly identify which version is active.
+Demo completo de blue-green deployment usando Flask, Docker, Kubernetes, GitHub Actions e Terraform na AWS.
 
-## Project Overview
+## Como funciona o blue-green
 
-![Blue-Green Deployment Architecture](https://i.ibb.co/vQF2M8Y/blue-green-deployment.png)
+Dois ambientes identicos rodam em paralelo no mesmo cluster EKS:
 
-### Features
-- **Blue-Green Deployment**: Two identical environments (blue and green) for zero-downtime deployments
-- **Jenkins CI/CD Pipeline**: Parameterized build with options to deploy to blue or green environment
-- **AWS EKS Integration**: Kubernetes-based deployment for scalability and reliability
-- **Docker Containerization**: Application packaged as Docker containers for consistency
-- **Visual Distinction**: Clear visual difference between blue and green deployments
+- **Blue**: ambiente ativo recebendo trafego de producao
+- **Green**: ambiente em standby, recebe o novo deploy
 
-### Application Access
-- The application runs on port **5000**
-- Access via: `http://<LOAD_BALANCER_IP>:5000`
-
-## Project Structure
+O switch de trafego e feito alterando o `selector` do Kubernetes Service para apontar para o novo ambiente. O rollback e instantaneo, basta reverter o selector.
 
 ```
-.
-├── app/                      # Flask application
-│   ├── static/               # Static assets (CSS, JS, images)
-│   ├── templates/            # HTML templates
-│   ├── blue_config.py        # Configuration for blue environment
-│   ├── green_config.py       # Configuration for green environment
-│   └── app.py                # Main Flask application
-├── k8s/                      # Kubernetes configuration files
-│   ├── blue-deployment.yaml  # Blue deployment configuration
-│   ├── green-deployment.yaml # Green deployment configuration
-│   └── service.yaml          # Service and load balancer configuration
-├── jenkins/                  # Jenkins configuration
-│   └── Jenkinsfile           # Jenkins pipeline definition
-├── Dockerfile                # Docker image definition
-└── README.md                 # Project documentation
+[GitHub Actions] --> build imagem --> push ECR
+                --> deploy blue ou green
+                --> aguarda pods Ready
+                --> patch service selector
+                --> trafego comuta sem downtime
 ```
 
-## Setup Instructions
+## Stack
 
-### Prerequisites
-- AWS Account with EKS cluster configured
-- Jenkins server with necessary plugins
-- Docker Hub account
-- kubectl configured to access your EKS cluster
+| Camada | Tecnologia |
+|---|---|
+| App | Python 3.12 / Flask / Gunicorn |
+| Container | Docker multi-stage (88MB) |
+| Orquestracao | Kubernetes (AWS EKS 1.31) |
+| CI/CD | GitHub Actions + OIDC |
+| Registry | Amazon ECR |
+| Infra | Terraform (5 stacks) |
+| Load Balancer | AWS ALB via AWS Load Balancer Controller |
 
-### 1. EKS Cluster Setup
+## Estrutura do projeto
 
-Ensure your EKS cluster is created:
+```
+app/                    Aplicacao Flask
+  app.py                Rotas / e /health
+  requirements.txt      Dependencias pinadas
+  templates/            HTML com estilo blue ou green
+  static/               CSS e JS
+
+k8s/
+  blue-deployment.yaml  Deployment ambiente blue
+  green-deployment.yaml Deployment ambiente green
+  service.yaml          ClusterIP service
+  ingress.yaml          ALB Ingress (entry point externo)
+  network-policy.yaml   Restricao de trafego por namespace
+
+terraform/
+  00-remote-backend/    S3 para estado Terraform
+  01-networking/        VPC, subnets, NAT Gateway
+  02-eks/               Cluster EKS, node group, ECR
+  03-ci-cd/             OIDC provider para GitHub Actions
+  04-addons/            AWS Load Balancer Controller
+
+.github/workflows/
+  deploy.yml            Pipeline de deploy blue ou green
+
+docs/
+  adr/                  Architecture Decision Records
+  security/             Security audit reports
+
+.claude/agents/
+  devops-architect-engineer.md
+  devops-senior-engineer.md
+  devsecops-senior-engineer.md
+```
+
+## Infra AWS
+
+| Recurso | Stack |
+|---|---|
+| S3 state bucket | 00-remote-backend |
+| VPC + subnets + NAT | 01-networking |
+| EKS cluster + ECR | 02-eks |
+| OIDC role GitHub Actions | 03-ci-cd |
+| AWS Load Balancer Controller | 04-addons |
+
+### Subir a infra
 
 ```bash
-# Verify connection to your EKS cluster
-kubectl config use-context arn:aws:eks:us-east-1:ACCOUNT_ID:cluster/kastro-eks
-kubectl get nodes
+for stack in 00-remote-backend 01-networking 02-eks 03-ci-cd 04-addons; do
+  cd terraform/$stack
+  terraform init && terraform apply -var-file="envs/production.tfvars"
+  cd ../..
+done
 ```
 
-### 2. Jenkins Configuration
+## Deploy
 
-1. Install required Jenkins plugins:
-   - Amazon EKS
-   - Docker Pipeline
-   - Kubernetes CLI
-   - Pipeline: AWS Steps
+1. Acesse **Actions** no GitHub
+2. Selecione **Blue-Green Deploy**
+3. Clique em **Run workflow**
+4. Escolha `blue` ou `green`
 
-2. Configure Jenkins credentials:
-   - `docker-creds`: Docker Hub credentials
-   - `aws-eks-creds`: AWS credentials for EKS access
+O pipeline so comuta o trafego depois que os pods do novo ambiente estao `Ready`.
 
-3. Create a new Jenkins pipeline:
-   - Type: Pipeline
-   - Definition: Pipeline script from SCM
-   - SCM: Git (provide your repository URL)
-   - Script Path: jenkins/Jenkinsfile
+## Rollback
 
-### 3. Deployment
+```bash
+./switch-deployment.sh blue
+```
 
-1. Build with Parameters:
-   - Select "Build with Parameters" in Jenkins
-   - Choose either "blue" or "green" for the DEPLOY_ENV parameter
+Ou direto via kubectl:
 
-2. The pipeline will:
-   - Clone the repository
-   - Build Docker image with the appropriate tag
-   - Push the image to Docker Hub
-   - Deploy to the selected environment in the EKS cluster
+```bash
+kubectl patch service blue-green-service \
+  -n blue-green-demo \
+  -p '{"spec":{"selector":{"app":"blue-app"}}}'
+```
 
-## CI/CD Pipeline Steps
+## Verificar ambiente ativo
 
-1. **Clone Repository**: Pull the latest code from Git
-2. **Build Docker Image**: Create Docker image with blue or green configuration
-3. **Push Docker Image**: Push the tagged image to Docker Hub
-4. **Deploy to EKS**: Apply Kubernetes configs to deploy to blue or green environment
+```bash
+kubectl get service blue-green-service -n blue-green-demo \
+  -o jsonpath='{.spec.selector}'
 
-## Blue-Green Deployment Strategy
+kubectl get ingress blue-green-ingress -n blue-green-demo
+```
 
-- **Blue Environment**: Initial production environment
-- **Green Environment**: New version environment
+## Secret necessario no GitHub
 
-The strategy works as follows:
-1. New changes are deployed to the inactive environment (blue or green)
-2. Testing is performed on the inactive environment
-3. When ready, traffic is switched to the newly deployed environment
-4. The previous environment remains available for quick rollback if needed
+```
+AWS_ROLE_ARN = arn:aws:iam::074994084847:role/devops-ia-production-github-actions
+```
 
-## Troubleshooting
+## ADRs
 
-If you encounter issues:
+Decisoes arquiteturais em `docs/adr/`:
 
-1. Check Jenkins build logs for errors
-2. Verify Kubernetes deployments: `kubectl get deployments`
-3. Check pod status: `kubectl get pods`
-4. View pod logs: `kubectl logs <pod-name>`
-
-## Credits
-
-Designed, Developed & Deployed by KASTRO
+| ADR | Decisao |
+|---|---|
+| ADR-001 | Switch via kubectl patch no Service selector |
+| ADR-002 | GitHub Actions + ECR |
+| ADR-003 | ALB via Ingress |
+| ADR-004 | Imagem neutra sem ARG DEPLOY_ENV |
+| ADR-005 | Container non-root com filesystem read-only |

@@ -1,0 +1,123 @@
+name: Blue-Green Deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      deploy_env:
+        description: 'Environment to deploy (blue or green)'
+        required: true
+        type: choice
+        options:
+          - blue
+          - green
+
+env:
+  AWS_REGION: us-east-1
+  ECR_REGISTRY: 074994084847.dkr.ecr.us-east-1.amazonaws.com
+  ECR_REPOSITORY: devops-ia/production/blue-green-demo
+  EKS_CLUSTER: devops-ia-production
+  K8S_NAMESPACE: blue-green-demo
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: IaC Security Scan (Checkov)
+        run: |
+          docker run --rm \
+            -v "$(pwd)":/tf \
+            bridgecrew/checkov:latest \
+            --directory /tf/k8s \
+            --output cli \
+            --check HIGH,CRITICAL \
+            --compact
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push image
+        env:
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          docker build \
+            -t $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG \
+            -t $ECR_REGISTRY/$ECR_REPOSITORY:${{ inputs.deploy_env }}-latest \
+            .
+          docker push $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG
+          docker push $ECR_REGISTRY/$ECR_REPOSITORY:${{ inputs.deploy_env }}-latest
+
+      - name: Image Security Scan (Trivy)
+        env:
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          docker run --rm \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            aquasec/trivy:latest image \
+            --exit-code 1 \
+            --severity CRITICAL \
+            --no-progress \
+            $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG
+
+      - name: Update kubeconfig
+        run: |
+          aws eks update-kubeconfig \
+            --region $AWS_REGION \
+            --name $EKS_CLUSTER
+          kubectl create namespace $K8S_NAMESPACE --dry-run=client -o yaml | kubectl apply -f -
+
+      - name: Verify target environment is healthy before switch
+        env:
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          sed "s|IMAGE_PLACEHOLDER|$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG|g" \
+            k8s/${{ inputs.deploy_env }}-deployment.yaml | kubectl apply -f -
+
+          echo "Waiting for ${{ inputs.deploy_env }} deployment to be ready..."
+          kubectl rollout status deployment/${{ inputs.deploy_env }}-deployment \
+            --namespace=$K8S_NAMESPACE \
+            --timeout=300s
+
+          kubectl wait \
+            --for=condition=ready pods \
+            -l app=${{ inputs.deploy_env }}-app \
+            --namespace=$K8S_NAMESPACE \
+            --timeout=300s
+
+      - name: Switch traffic to ${{ inputs.deploy_env }}
+        run: |
+          kubectl patch service blue-green-service \
+            --namespace=$K8S_NAMESPACE \
+            -p '{"spec":{"selector":{"app":"${{ inputs.deploy_env }}-app"}}}'
+          echo "Traffic switched to ${{ inputs.deploy_env }}"
+
+      - name: Apply Ingress
+        run: |
+          kubectl apply -f k8s/ingress.yaml
+
+      - name: Verify deployment
+        run: |
+          echo "Active deployments:"
+          kubectl get deployments --namespace=$K8S_NAMESPACE
+
+          echo "Service selector:"
+          kubectl get service blue-green-service --namespace=$K8S_NAMESPACE -o jsonpath='{.spec.selector}'
+
+          echo "Ingress status:"
+          kubectl get ingress blue-green-ingress --namespace=$K8S_NAMESPACE
+
+          echo "Pod status:"
+          kubectl get pods -l app=${{ inputs.deploy_env }}-app --namespace=$K8S_NAMESPACE -o wide
