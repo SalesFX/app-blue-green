@@ -3,6 +3,7 @@
 *.tfstate
 *.tfstate.backup
 *.tfvars.bak
+**/envs/production.tfvars
 
 # Python
 __pycache__/
