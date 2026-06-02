@@ -75,3 +75,30 @@ resource "aws_iam_role_policy_attachment" "github_actions_ecr" {
   role       = aws_iam_role.github_actions.name
   policy_arn = aws_iam_policy.ecr_push.arn
 }
+
+data "aws_iam_policy_document" "eks_deploy" {
+  statement {
+    sid    = "EKSDescribeCluster"
+    effect = "Allow"
+
+    actions = [
+      "eks:DescribeCluster",
+      "eks:ListClusters",
+    ]
+
+    resources = ["arn:aws:eks:${var.aws_region}:${data.aws_caller_identity.current.account_id}:cluster/*"]
+  }
+}
+
+data "aws_caller_identity" "current" {}
+
+resource "aws_iam_policy" "eks_deploy" {
+  name        = "${var.github_actions.role_name}-eks-deploy"
+  description = "Allows GitHub Actions to describe EKS cluster for kubeconfig and kubectl."
+  policy      = data.aws_iam_policy_document.eks_deploy.json
+}
+
+resource "aws_iam_role_policy_attachment" "github_actions_eks" {
+  role       = aws_iam_role.github_actions.name
+  policy_arn = aws_iam_policy.eks_deploy.arn
+}
