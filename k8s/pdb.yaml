@@ -1,0 +1,22 @@
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: blue-pdb
+  namespace: blue-green-demo
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: blue-app
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: green-pdb
+  namespace: blue-green-demo
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: green-app

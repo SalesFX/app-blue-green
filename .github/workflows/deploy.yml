@@ -77,7 +77,10 @@ jobs:
           aws eks update-kubeconfig \
             --region $AWS_REGION \
             --name $EKS_CLUSTER
-          kubectl create namespace $K8S_NAMESPACE --dry-run=client -o yaml | kubectl apply -f -
+          kubectl apply -f k8s/namespace.yaml
+          kubectl apply -f k8s/network-policy.yaml
+          kubectl apply -f k8s/service.yaml
+          kubectl apply -f k8s/pdb.yaml
 
       - name: Verify target environment is healthy before switch
         env:
