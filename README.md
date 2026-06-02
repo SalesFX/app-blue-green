@@ -1,138 +1,268 @@
 # Blue-Green Deployment on AWS EKS
 
-Demo completo de blue-green deployment usando Flask, Docker, Kubernetes, GitHub Actions e Terraform na AWS.
+[![Blue-Green Deploy](https://github.com/SalesFX/app-blue-green/actions/workflows/deploy.yml/badge.svg)](https://github.com/SalesFX/app-blue-green/actions/workflows/deploy.yml)
+![Terraform](https://img.shields.io/badge/Terraform-5-7B42BC?logo=terraform)
+![Kubernetes](https://img.shields.io/badge/EKS-1.31-326CE5?logo=kubernetes)
+![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python)
+![Docker](https://img.shields.io/badge/Docker-multi--stage-2496ED?logo=docker)
+
+Projeto completo de blue-green deployment rodando na AWS com zero downtime. A cada deploy, o novo ambiente sobe em paralelo com o ativo, recebe health check, e so entao o trafego e comutado. Rollback e instantaneo via script sem necessidade de novo build.
+
+---
+
+## Demonstracao
+
+<!-- Adicione screenshots da UI blue e green -->
+<!-- Tire print do navegador acessando o ALB com blue e depois com green -->
+<!-- Salve em docs/images/blue-ui.png e docs/images/green-ui.png -->
+
+| Ambiente Blue | Ambiente Green |
+|---|---|
+| ![Blue UI](docs/images/blue-ui.png) | ![Green UI](docs/images/green-ui.png) |
+
+<!-- Screenshot do pipeline no GitHub Actions -->
+<!-- Salve em docs/images/pipeline.png -->
+![Pipeline](docs/images/pipeline.png)
+
+---
 
 ## Como funciona o blue-green
 
-Dois ambientes identicos rodam em paralelo no mesmo cluster EKS:
+```
+PRODUCAO NORMAL
+  [ALB] --> [blue-service] --> [blue pods v1]
+             green pods ficam em standby
 
-- **Blue**: ambiente ativo recebendo trafego de producao
-- **Green**: ambiente em standby, recebe o novo deploy
+NOVO DEPLOY (v2)
+  1. GitHub Actions sobe v2 nos green pods
+  2. Aguarda todos os pods ficarem Ready
+  3. Patch do Service: selector blue-app --> green-app
+  4. [ALB] --> [green pods v2]   (trafego comutado, zero downtime)
+  5. Blue pods ficam em standby com v1 para rollback
 
-O switch de trafego e feito alterando o `selector` do Kubernetes Service para apontar para o novo ambiente. O rollback e instantaneo, basta reverter o selector.
+ROLLBACK (se v2 tiver problema)
+  ./switch-deployment.sh blue
+  [ALB] --> [blue pods v1]   (instantaneo, sem novo build)
+```
+
+---
+
+## Arquitetura
 
 ```
-[GitHub Actions] --> build imagem --> push ECR
-                --> deploy blue ou green
-                --> aguarda pods Ready
-                --> patch service selector
-                --> trafego comuta sem downtime
+GitHub
+  |
+  | push / workflow_dispatch
+  v
+GitHub Actions Runner
+  |-- Checkov (IaC scan)
+  |-- docker build
+  |-- Trivy (CVE scan)
+  |-- aws eks update-kubeconfig
+  |-- kubectl apply (blue ou green deployment)
+  |-- kubectl wait --for=condition=ready
+  |-- kubectl patch service (switch de trafego)
+  v
+Amazon ECR
+  (imagem armazenada: devops-ia/production/blue-green-demo)
+
+AWS EKS Cluster (devops-ia-production)
+  Namespace: blue-green-demo
+  |
+  |-- blue-deployment  (2 replicas)  <-- ativo ou standby
+  |-- green-deployment (2 replicas)  <-- ativo ou standby
+  |-- blue-green-service (ClusterIP)
+  |-- blue-green-ingress (ALB)
+  |-- NetworkPolicy
+  |-- PodDisruptionBudget (blue + green)
+  v
+AWS ALB
+  URL unico, sem downtime durante o switch
 ```
+
+---
 
 ## Stack
 
 | Camada | Tecnologia |
 |---|---|
-| App | Python 3.12 / Flask / Gunicorn |
-| Container | Docker multi-stage (88MB) |
-| Orquestracao | Kubernetes (AWS EKS 1.31) |
-| CI/CD | GitHub Actions + OIDC |
-| Registry | Amazon ECR |
-| Infra | Terraform (5 stacks) |
+| App | Python 3.12 / Flask 3.1.0 / Gunicorn 23.0.0 |
+| Container | Docker multi-stage, python:3.12-alpine (88MB) |
+| Orquestracao | Kubernetes 1.31 no AWS EKS |
+| CI/CD | GitHub Actions com OIDC (sem credenciais estaticas) |
+| Registry | Amazon ECR com scan on push |
+| Infra | Terraform (5 stacks, estado no S3) |
 | Load Balancer | AWS ALB via AWS Load Balancer Controller |
+| Seguranca | Trivy (imagem), Checkov (IaC), non-root container |
+
+---
+
+## Pipeline
+
+Cada deploy passa por 6 etapas antes de tocar em producao:
+
+```
+Checkout
+   |
+Checkov (IaC scan nos manifests k8s)
+   |
+OIDC Auth (credenciais temporarias AWS, sem chaves estaticas)
+   |
+Docker build + push ECR
+   |
+Trivy (bloqueia se houver CVE critico na imagem)
+   |
+kubectl deploy + wait Ready + switch selector
+```
+
+---
 
 ## Estrutura do projeto
 
 ```
 app/                    Aplicacao Flask
-  app.py                Rotas / e /health
-  requirements.txt      Dependencias pinadas
-  templates/            HTML com estilo blue ou green
+  app.py                Rotas: / e /health
+  requirements.txt      Dependencias pinadas (flask, gunicorn)
+  templates/index.html  UI com tema blue ou green
   static/               CSS e JS
 
 k8s/
-  blue-deployment.yaml  Deployment ambiente blue
-  green-deployment.yaml Deployment ambiente green
-  service.yaml          ClusterIP service
+  namespace.yaml        Namespace com labels
+  blue-deployment.yaml  Deployment blue (securityContext, emptyDir)
+  green-deployment.yaml Deployment green
+  service.yaml          ClusterIP (selector aponta para blue ou green)
   ingress.yaml          ALB Ingress (entry point externo)
-  network-policy.yaml   Restricao de trafego por namespace
+  network-policy.yaml   Restricao ingress/egress por namespace
+  pdb.yaml              PodDisruptionBudget (blue + green)
 
 terraform/
   00-remote-backend/    S3 para estado Terraform
-  01-networking/        VPC, subnets, NAT Gateway
-  02-eks/               Cluster EKS, node group, ECR
-  03-ci-cd/             OIDC provider para GitHub Actions
-  04-addons/            AWS Load Balancer Controller
+  01-networking/        VPC, subnets publicas/privadas, NAT Gateway
+  02-eks/               Cluster EKS, node group, ECR repos
+  03-ci-cd/             OIDC provider + IAM role GitHub Actions
+  04-addons/            AWS Load Balancer Controller (Helm)
 
 .github/workflows/
-  deploy.yml            Pipeline de deploy blue ou green
+  deploy.yml            Pipeline completo de deploy
 
 docs/
-  adr/                  Architecture Decision Records
-  security/             Security audit reports
+  adr/                  5 Architecture Decision Records
+  security/             Security audit report (Trivy, Checkov, K8s)
 
 .claude/agents/
-  devops-architect-engineer.md
-  devops-senior-engineer.md
-  devsecops-senior-engineer.md
+  devops-architect-engineer.md    Analisa arquitetura e escreve ADRs
+  devops-senior-engineer.md       Implementa ADRs
+  devsecops-senior-engineer.md    Auditoria de seguranca
 ```
 
-## Infra AWS
+---
 
-| Recurso | Stack |
-|---|---|
-| S3 state bucket | 00-remote-backend |
-| VPC + subnets + NAT | 01-networking |
-| EKS cluster + ECR | 02-eks |
-| OIDC role GitHub Actions | 03-ci-cd |
-| AWS Load Balancer Controller | 04-addons |
+## Pre-requisitos
 
-### Subir a infra
+- AWS CLI configurado (`aws configure` ou role/profile)
+- Terraform >= 1.5
+- kubectl
+- Docker
+- Conta GitHub com Actions habilitado
+
+---
+
+## Como subir do zero
+
+### 1. Infra AWS
 
 ```bash
-for stack in 00-remote-backend 01-networking 02-eks 03-ci-cd 04-addons; do
-  cd terraform/$stack
-  terraform init && terraform apply -var-file="envs/production.tfvars"
-  cd ../..
-done
+# Em ordem — cada stack depende da anterior
+cd terraform/00-remote-backend && terraform init && terraform apply -var-file="envs/production.tfvars"
+cd ../01-networking            && terraform init && terraform apply -var-file="envs/production.tfvars"
+cd ../02-eks                   && terraform init && terraform apply -var-file="envs/production.tfvars"
+cd ../03-ci-cd                 && terraform init && terraform apply -var-file="envs/production.tfvars"
+cd ../04-addons                && terraform init && terraform apply -var-file="envs/production.tfvars"
 ```
 
-## Deploy
+### 2. Secret no GitHub
 
-1. Acesse **Actions** no GitHub
-2. Selecione **Blue-Green Deploy**
-3. Clique em **Run workflow**
-4. Escolha `blue` ou `green`
+```
+Settings > Secrets > Actions > New repository secret
 
-O pipeline so comuta o trafego depois que os pods do novo ambiente estao `Ready`.
-
-## Rollback
-
-```bash
-./switch-deployment.sh blue
+Nome:  AWS_ROLE_ARN
+Valor: (ARN da role criada pelo Stack 03 — output: github_actions_role_arn)
 ```
 
-Ou direto via kubectl:
+### 3. Namespace e recursos base
 
 ```bash
-kubectl patch service blue-green-service \
-  -n blue-green-demo \
-  -p '{"spec":{"selector":{"app":"blue-app"}}}'
+aws eks update-kubeconfig --region us-east-1 --name devops-ia-production
+
+kubectl apply -f k8s/namespace.yaml
+kubectl apply -f k8s/network-policy.yaml
+kubectl apply -f k8s/service.yaml
+kubectl apply -f k8s/pdb.yaml
+kubectl apply -f k8s/ingress.yaml
 ```
 
-## Verificar ambiente ativo
+### 4. Primeiro deploy
 
+```
+GitHub > Actions > Blue-Green Deploy > Run workflow > blue
+```
+
+---
+
+## Como usar no dia a dia
+
+**Subir nova versao:**
+```
+Actions > Blue-Green Deploy > Run workflow > (escolha o standby)
+```
+
+**Ver qual ambiente esta ativo:**
 ```bash
-kubectl get service blue-green-service -n blue-green-demo \
-  -o jsonpath='{.spec.selector}'
+kubectl get svc blue-green-service -n blue-green-demo -o jsonpath='{.spec.selector}'
+```
 
+**Rollback instantaneo:**
+```bash
+./switch-deployment.sh blue   # ou green
+```
+
+**Ver URL do ALB:**
+```bash
 kubectl get ingress blue-green-ingress -n blue-green-demo
 ```
 
-## Secret necessario no GitHub
+---
 
-```
-AWS_ROLE_ARN = arn:aws:iam::074994084847:role/devops-ia-production-github-actions
-```
+## Seguranca
 
-## ADRs
+- Autenticacao AWS via OIDC — token JWT temporario (15min), sem `AWS_ACCESS_KEY_ID` estatico
+- Imagem Docker roda como `appuser` UID 1001, filesystem read-only
+- Trivy bloqueia o deploy se houver CVE critico na imagem
+- Checkov valida os manifests K8s antes de qualquer apply
+- NetworkPolicy restringe ingress/egress no namespace
+- PodDisruptionBudget garante minimo 1 replica durante manutencao de nodes
 
-Decisoes arquiteturais em `docs/adr/`:
+Ver relatorio completo: [`docs/security/SEC-REPORT-001-initial-audit.md`](docs/security/SEC-REPORT-001-initial-audit.md)
+
+---
+
+## Decisoes arquiteturais
+
+Todas documentadas em [`docs/adr/`](docs/adr/):
 
 | ADR | Decisao |
 |---|---|
-| ADR-001 | Switch via kubectl patch no Service selector |
-| ADR-002 | GitHub Actions + ECR |
-| ADR-003 | ALB via Ingress |
-| ADR-004 | Imagem neutra sem ARG DEPLOY_ENV |
-| ADR-005 | Container non-root com filesystem read-only |
+| [ADR-001](docs/adr/ADR-001-blue-green-traffic-switch.md) | Switch via kubectl patch no Service selector com pre-switch health check |
+| [ADR-002](docs/adr/ADR-002-cicd-tool-and-registry.md) | GitHub Actions + ECR substituindo Jenkins + Docker Hub |
+| [ADR-003](docs/adr/ADR-003-alb-ingress-replace-loadbalancer.md) | ALB via Ingress substituindo type LoadBalancer |
+| [ADR-004](docs/adr/ADR-004-decouple-deploy-env-from-build.md) | Imagem Docker neutra sem ARG DEPLOY_ENV |
+| [ADR-005](docs/adr/ADR-005-container-security-context.md) | Container non-root com readOnlyRootFilesystem |
+
+---
+
+## Autor
+
+**Samuel Sales** — DevOps Engineer
+
+[![GitHub](https://img.shields.io/badge/GitHub-SalesFX-181717?logo=github)](https://github.com/SalesFX)
+[![LinkedIn](https://img.shields.io/badge/LinkedIn-Samuel%20Sales-0A66C2?logo=linkedin)](https://www.linkedin.com/in/samuel-sales)
