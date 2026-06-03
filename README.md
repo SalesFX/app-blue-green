@@ -315,4 +315,4 @@ Todas as decisoes tecnicas relevantes estao documentadas em [`docs/adr/`](docs/a
 **Samuel Sales** -- DevOps Engineer
 
 [![GitHub](https://img.shields.io/badge/GitHub-SalesFX-181717?logo=github&logoColor=white)](https://github.com/SalesFX)
-[![LinkedIn](https://img.shields.io/badge/LinkedIn-Samuel%20Sales-0A66C2?logo=linkedin&logoColor=white)](https://www.linkedin.com/in/samuel-sales)
+[![LinkedIn](https://img.shields.io/badge/LinkedIn-Samuel%20Sales-0A66C2?logo=linkedin&logoColor=white)](https://www.linkedin.com/in/samuelsalesme)
